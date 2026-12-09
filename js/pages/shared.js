@@ -269,18 +269,25 @@ export async function resultsView(view, studentId) {
 
 export async function feesView(view, studentId, ctx = null) {
   view.innerHTML = loadingBlock();
-  const [bal, student, pays, claims] = await Promise.all([
+  const [bal, student, pays, claims, invoices] = await Promise.all([
     must(sb.from('student_fee_balances').select('*').eq('student_id', studentId).maybeSingle()),
     must(sb.from('students').select('id,full_name,student_no,class_id,classes(name)').eq('id', studentId).single()),
     must(sb.from('fee_payments').select('*, school_fees(name,term)').eq('student_id', studentId).order('paid_on', { ascending: false }).limit(200)),
     ctx ? must(sb.from('payment_claims').select('*').eq('student_id', studentId).order('created_at', { ascending: false }).limit(30)) : [],
+    ctx ? must(sb.from('slpay_invoices').select('*').eq('student_id', studentId).order('created_at', { ascending: false }).limit(10)).catch(() => []) : [],
   ]);
   const fees = student.class_id ? await must(sb.from('school_fees').select('*').eq('class_id', student.class_id).order('due_date')) : [];
   const total = Number(bal?.total_fees || 0), paid = Number(bal?.total_paid || 0), due = Number(bal?.balance || 0);
   const share = total ? Math.min(100, Math.round((paid / total) * 100)) : 0;
+  const open = invoices.filter((i) => i.status === 'pending' && i.code);
+  const payHtml = ctx ? `<div class="card" style="margin-bottom:16px"><div class="card-head"><div><h3>Pay school fees with SL Pay</h3><small class="muted">Get a payment code, then pay it in the SL Pay app. Your balance updates automatically.</small></div>
+      <button class="btn primary" id="fv-pay" ${due > 0 ? '' : 'disabled'}>${icon('wallet', 16)} ${due > 0 ? 'Pay now' : 'Nothing to pay'}</button></div>
+      ${open.length ? `<div class="notice" style="margin-top:10px">${icon('info', 18)}<span>You have ${open.length} unpaid payment code${open.length > 1 ? 's' : ''}:
+        ${open.map((i) => `<br><b>${esc(i.code)}</b> for ${fmtMoney(i.amount)} <button class="btn ghost sm" data-slpay-check="${i.id}">I have paid, check</button> ${i.pay_url ? `<a class="btn ghost sm" href="${esc(i.pay_url)}" target="_blank" rel="noopener">Open SL Pay</a>` : ''}`).join('')}</span></div>` : ''}</div>` : '';
   const claimsHtml = ctx ? `<div class="card flush" style="margin-top:16px"><div class="card-head pad"><div><h3>Payments you reported</h3><small class="muted">Paid by mobile money or bank transfer? Report it here and the school will confirm it.</small></div><button class="btn primary sm" id="fv-report">${icon('plus', 15)} Report a payment</button></div>
       ${claims.length ? tableHtml({ columns: [{ label: 'Date', render: (c) => fmtDate(c.paid_on) }, { label: 'Reference', render: (c) => esc(c.reference) }, { label: 'Amount', cls: 'num', render: (c) => fmtMoney(c.amount) }, { label: 'Status', render: (c) => badge(c.status, c.status === 'approved' ? 'ok' : c.status === 'rejected' ? 'bad' : 'warn') + (c.review_note ? `<span class="sub">${esc(c.review_note)}</span>` : '') }], rows: claims }) : ''}</div>` : '';
   view.innerHTML = `
+    ${payHtml}
     <div class="stats">
       <div class="stat"><span class="ico">${icon('wallet')}</span><div><b>${fmtMoney(total)}</b><span>Total fees</span></div></div>
       <div class="stat ok"><span class="ico">${icon('check')}</span><div><b>${fmtMoney(paid)}</b><span>Paid</span></div></div>
@@ -291,6 +298,9 @@ export async function feesView(view, studentId, ctx = null) {
       <div class="card flush"><div class="pad"><h3>Fee structure</h3></div>${tableHtml({ columns: [{ label: 'Fee', render: (f) => `${esc(f.name)}<span class="sub">${esc(f.term)}</span>` }, { label: 'Due', render: (f) => fmtDate(f.due_date) }, { label: 'Amount', cls: 'num', render: (f) => fmtMoney(f.amount) }], rows: fees, empty: 'No fees set for this class yet' })}</div>
       <div class="card flush"><div class="pad"><h3>Payment history</h3></div>${tableHtml({ columns: [{ label: 'Receipt', render: (p) => esc(p.receipt_no) }, { label: 'Date', render: (p) => fmtDate(p.paid_on) }, { label: 'Amount', cls: 'num', render: (p) => fmtMoney(p.amount) }, { label: '', cls: 'actions', render: (p) => `<button class="icon-btn" data-rc="${p.id}" title="View receipt" aria-label="View receipt">${icon('receipt', 16)}</button>` }], rows: pays, empty: 'No payments recorded yet' })}</div>
     </div>${claimsHtml}`;
+  const rerender = () => feesView(view, studentId, ctx);
+  $('#fv-pay', view)?.addEventListener('click', () => payWithSlPay(student, fees, due, rerender));
+  $$('[data-slpay-check]', view).forEach((b) => b.addEventListener('click', () => checkSlPay(b.dataset.slpayCheck, b, rerender)));
   $('#fv-report', view)?.addEventListener('click', () => reportPayment(student, fees, ctx, () => feesView(view, studentId, ctx)));
   view.addEventListener('click', (e) => {
     const b = e.target.closest('[data-rc]'); if (!b) return;
@@ -363,6 +373,54 @@ function reportPayment(student, fees, ctx, done) {
       }
       await must(sb.from('payment_claims').insert({ ...values, student_id: student.id, submitted_by: ctx.user.id, proof_path }).select('id'));
       toast('Sent. The school will confirm your payment shortly.'); m.close(); done();
+    } catch (err) { fail(err); setBusy(e.currentTarget, false); }
+  };
+}
+
+
+/* ---------- SL Pay: the family gets a payment code, pays it in the SL Pay app, and the fee is recorded automatically ---------- */
+const SLPAY_FN = 'smooth-api'; // the Edge Function in this Supabase project (slpay-invoice)
+
+async function checkSlPay(invoiceId, btn, done) {
+  if (btn) setBusy(btn, true, 'Checking');
+  try {
+    const { status } = await callFunction(SLPAY_FN, { action: 'refresh', invoice_id: invoiceId });
+    if (status === 'paid') { toast('Payment received. Thank you!'); done(); }
+    else if (status === 'cancelled') { toast('That payment code was cancelled.', 'info'); done(); }
+    else { toast('Not paid yet. Finish the payment in SL Pay, then check again.', 'info'); if (btn) setBusy(btn, false); }
+  } catch (err) { fail(err); if (btn) setBusy(btn, false); }
+}
+
+function payWithSlPay(student, fees, due, done) {
+  const fields = [
+    { name: 'fee_id', label: 'Pay for', type: 'select', blank: 'General school fees', full: true, options: fees.map((f) => ({ value: f.id, label: `${f.name} (${f.term}) - ${fmtMoney(f.amount)}` })) },
+    { name: 'amount', label: 'Amount to pay', type: 'number', required: true, min: 1, max: Math.min(due, 50000), step: '0.01', full: true, help: `Outstanding balance: ${fmtMoney(due)}. One payment can be at most 50,000.00; pay larger balances in parts.` },
+  ];
+  const m = modal({ title: `Pay fees for ${student.full_name}`, size: 'md',
+    html: `<div id="sp-form">${formHtml(fields, { amount: Math.min(due, 50000) })}</div><div id="sp-result" hidden></div>`,
+    footer: `<button class="btn ghost" data-close>Cancel</button><button class="btn primary" id="sp-go">Get payment code</button>` });
+  const form = $('form', m.el);
+  const sel = form.querySelector('[name=fee_id]'), amt = form.querySelector('[name=amount]');
+  sel?.addEventListener('change', () => { const f = fees.find((x) => x.id === sel.value); amt.value = f ? Math.min(Number(f.amount), due, 50000) : Math.min(due, 50000); });
+
+  $('#sp-go', m.el).onclick = async (e) => {
+    const { ok, values } = readForm(form, fields); if (!ok) return;
+    setBusy(e.currentTarget, true, 'Creating code');
+    try {
+      const inv = await callFunction(SLPAY_FN, { action: 'create', student_id: student.id, amount: Number(values.amount), fee_id: values.fee_id || null });
+      $('#sp-form', m.el).hidden = true;
+      const r = $('#sp-result', m.el); r.hidden = false;
+      r.innerHTML = `<div style="text-align:center;padding:8px 0">
+        <p class="muted" style="margin:0">Your SL Pay payment code for ${fmtMoney(inv.amount)}</p>
+        <div style="font-size:34px;font-weight:800;letter-spacing:4px;margin:10px 0" id="sp-code">${esc(inv.code)}</div>
+        <p class="muted">Open the SL Pay app, choose <b>School payments</b> and enter this code (or tap the button below). When you have paid, press <b>I have paid</b>.</p>
+        <p style="display:flex;gap:8px;justify-content:center;flex-wrap:wrap">
+          ${inv.pay_url ? `<a class="btn primary" href="${esc(inv.pay_url)}" target="_blank" rel="noopener">Open SL Pay</a>` : ''}
+          <button class="btn ghost" id="sp-copy">Copy code</button>
+          <button class="btn ghost" id="sp-check">I have paid</button></p></div>`;
+      $('#sp-go', m.el).hidden = true;
+      $('#sp-copy', m.el).onclick = () => { navigator.clipboard?.writeText(inv.code).then(() => toast('Code copied'), () => toast('Select the code and copy it', 'info')); };
+      $('#sp-check', m.el).onclick = async (ev) => { await checkSlPay(inv.id, ev.currentTarget, () => { m.close(); done(); }); };
     } catch (err) { fail(err); setBusy(e.currentTarget, false); }
   };
 }
